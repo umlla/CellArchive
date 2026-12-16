@@ -11,7 +11,7 @@
 # file that could contain personal data.
 
 param(
-    [string]$Version = '4.0.0'
+    [string]$Version = '4.1.1'
 )
 
 $ErrorActionPreference = 'Stop'

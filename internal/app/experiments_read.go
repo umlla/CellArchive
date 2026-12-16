@@ -273,15 +273,23 @@ func actualSpanText(minutes *int64) string {
 	return fmt.Sprintf("%d 天 %d 小时", days, rest)
 }
 
+// experimentStartTime 实验开始时间（started_at）：所有「实际间隔」的基准
+func experimentStartTime(experiment Row) *time.Time {
+	text := strings.TrimSpace(rowString(experiment, "started_at"))
+	if text == "" {
+		return nil
+	}
+	parsed, err := parseDateTime(text, "开始时间")
+	if err != nil {
+		return nil
+	}
+	return &parsed
+}
+
 // annotateActualSpans 给已完成的检查点补上「距离实验开始多久」。
 // 基准是实验开始时间（started_at），不是上一次检查。
 func annotateActualSpans(checkpoints []Row, experiment Row) {
-	var started *time.Time
-	if text := rowString(experiment, "started_at"); text != "" {
-		if parsed, err := parseDateTime(text, "开始时间"); err == nil {
-			started = &parsed
-		}
-	}
+	started := experimentStartTime(experiment)
 	for _, item := range checkpoints {
 		item["actual_span_minutes"] = nil
 		item["actual_span_text"] = ""
@@ -298,6 +306,35 @@ func annotateActualSpans(checkpoints []Row, experiment Row) {
 		item["actual_span_text"] = actualSpanText(&minutes)
 		item["actual_from"] = "实验开始"
 	}
+}
+
+// annotateEndSpan 给「已标记完成 / 已终止」补上最终完成距实验开始的实际间隔。
+// 中间的检查点没勾选（一个都没有）时，时间轴上原本没有任何「实际间隔」，
+// 这里补一条结束记录，保证「最终完成 ↔ 开始实验」的总时长始终能看到。
+func annotateEndSpan(summary Row) {
+	summary["end_span_minutes"] = nil
+	summary["end_span_text"] = ""
+	summary["end_from"] = nil
+	status := rowString(summary, "status")
+	if status != "done" && status != "aborted" {
+		return
+	}
+	endText := strings.TrimSpace(rowString(summary, "ended_at"))
+	if endText == "" {
+		return
+	}
+	ended, err := parseDateTime(endText, "结束时间")
+	if err != nil {
+		return
+	}
+	started := experimentStartTime(summary)
+	if started == nil {
+		return
+	}
+	minutes := int64((ended.Sub(*started).Seconds()) / 60)
+	summary["end_span_minutes"] = minutes
+	summary["end_span_text"] = actualSpanText(&minutes)
+	summary["end_from"] = "实验开始"
 }
 
 func decorateCheckpoint(checkpoint Row, now time.Time, intervalUnit string) Row {
@@ -427,6 +464,8 @@ func getExperiment(ctx context.Context, q Querier, experimentID int64) (Row, err
 	summary["checkpoints"] = decorated
 	// 实际间隔 / 提前延后，供详情页展示
 	annotateActualSpans(decorated, summary)
+	// 最终完成（标记完成/终止）距实验开始多久：中间一个检查点都没勾也要有
+	annotateEndSpan(summary)
 	attached, err := attachRelations(ctx, q, []Row{summary})
 	if err != nil {
 		return nil, err

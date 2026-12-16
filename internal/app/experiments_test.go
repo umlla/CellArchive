@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // 细胞实验：建实验 → 自动排检查点 → 勾选完成 → 自动推进
@@ -95,6 +96,145 @@ func TestExperimentFinishKeepsHistory(t *testing.T) {
 	}
 	if doneFlag, ok := remaining[0].(map[string]any)["done"].(bool); !ok || !doneFlag {
 		t.Fatalf("保留的应是已完成记录：%#v", remaining[0])
+	}
+}
+
+// 标记完成而中间一个检查点都没勾时，仍要给出「最终完成 ↔ 开始实验」的实际间隔
+func TestExperimentEndSpanWithoutCheckpoints(t *testing.T) {
+	api := newTestAPI(t)
+	started := time.Now().Add(-73 * time.Hour)
+	exp := api.object("POST", "/api/experiments", map[string]any{
+		"name": "没有中途检查", "started_at": formatDateTime(started),
+		"interval_value": 1, "interval_unit": "d",
+	}, http.StatusCreated)
+	expPath := "/api/experiments/" + strconv.FormatInt(int64(number(t, exp["id"])), 10)
+	if len(exp["checkpoints"].([]any)) == 0 {
+		t.Fatalf("新建实验应排出检查点：%#v", exp["checkpoints"])
+	}
+
+	finished := api.object("POST", expPath+"/finish",
+		map[string]any{"status": "done", "end_reason": "到点收尾"}, http.StatusOK)
+	// 未完成的检查点被清掉，时间轴上不再有任何已勾选的记录
+	if len(finished["checkpoints"].([]any)) != 0 {
+		t.Fatalf("结束实验应清掉未完成的检查点：%#v", finished["checkpoints"])
+	}
+	if finished["end_from"] != "实验开始" {
+		t.Fatalf("end_from = %v，应为 实验开始", finished["end_from"])
+	}
+	minutes := number(t, finished["end_span_minutes"])
+	if minutes < 71*60 || minutes > 74*60 {
+		t.Fatalf("end_span_minutes = %v，应约为 73 小时", minutes)
+	}
+	if text, _ := finished["end_span_text"].(string); text == "" {
+		t.Fatalf("end_span_text 不应为空：%#v", finished["end_span_text"])
+	}
+
+	// 详情接口也要带上，刷新抽屉后仍然能看到
+	detail := api.object("GET", expPath, nil, http.StatusOK)
+	if number(t, detail["end_span_minutes"]) != minutes {
+		t.Fatalf("详情 end_span_minutes = %v，应为 %v", detail["end_span_minutes"], minutes)
+	}
+
+	// 重新开始后不再算「已结束」，间隔应当消失
+	reopened := api.object("PATCH", expPath, map[string]any{"status": "active"}, http.StatusOK)
+	if reopened["end_span_minutes"] != nil || reopened["end_span_text"] != "" || reopened["end_from"] != nil {
+		t.Fatalf("进行中的实验不应有结束间隔：%#v", reopened)
+	}
+}
+
+// 结束间隔的文案与基准（纯函数，不依赖当前时间）
+func TestAnnotateEndSpanText(t *testing.T) {
+	summary := Row{"status": "done", "started_at": "2026-11-13 22:00", "ended_at": "2026-12-01 09:04"}
+	annotateEndSpan(summary)
+	if summary["end_span_text"] != "17 天 11 小时" {
+		t.Fatalf("end_span_text = %v，应为 17 天 11 小时", summary["end_span_text"])
+	}
+	minutes, ok := summary["end_span_minutes"].(int64)
+	if !ok || minutes != 17*24*60+11*60+4 {
+		t.Fatalf("end_span_minutes = %#v，应为 %d", summary["end_span_minutes"], 17*24*60+11*60+4)
+	}
+	if summary["end_from"] != "实验开始" {
+		t.Fatalf("end_from = %v，应为 实验开始", summary["end_from"])
+	}
+
+	// 终止实验同样记录，短时长按小时
+	aborted := Row{"status": "aborted", "started_at": "2026-12-01 09:00", "ended_at": "2026-12-01 21:30"}
+	annotateEndSpan(aborted)
+	if aborted["end_span_text"] != "12 小时" {
+		t.Fatalf("终止实验 end_span_text = %v，应为 12 小时", aborted["end_span_text"])
+	}
+}
+
+// 没结束 / 缺开始时间 / 结束时间脏数据时不硬造间隔
+func TestAnnotateEndSpanSkipsUnfinished(t *testing.T) {
+	cases := []Row{
+		{"status": "active", "started_at": "2026-05-01 09:00", "ended_at": "2026-05-02 09:00"},
+		{"status": "paused", "started_at": "2026-05-01 09:00", "ended_at": "2026-05-02 09:00"},
+		{"status": "done", "started_at": "2026-05-01 09:00", "ended_at": nil},
+		{"status": "done", "started_at": "", "ended_at": "2026-05-02 09:00"},
+		{"status": "done", "started_at": "2026-05-01 09:00", "ended_at": "不是时间"},
+	}
+	for _, summary := range cases {
+		annotateEndSpan(summary)
+		if summary["end_span_minutes"] != nil || summary["end_span_text"] != "" || summary["end_from"] != nil {
+			t.Fatalf("%#v 不应有结束间隔：%#v", summary, summary["end_span_text"])
+		}
+	}
+}
+
+// 结束时间可以手动指定：不传就按当前时间，传了就按传的算间隔
+func TestExperimentFinishAcceptsEndedAt(t *testing.T) {
+	api := newTestAPI(t)
+	exp := api.object("POST", "/api/experiments", map[string]any{
+		"name": "补记完成时间", "started_at": "2026-11-13 22:00",
+		"interval_value": 1, "interval_unit": "d",
+	}, http.StatusCreated)
+	expPath := "/api/experiments/" + strconv.FormatInt(int64(number(t, exp["id"])), 10)
+
+	// 传一个明确的结束时间：间隔应精确等于 ended_at - started_at
+	finished := api.object("POST", expPath+"/finish", map[string]any{
+		"status": "done", "ended_at": "2026-11-20 10:00",
+	}, http.StatusOK)
+	if finished["ended_at"] != "2026-11-20 10:00" {
+		t.Fatalf("ended_at = %v，应为 2026-11-20 10:00", finished["ended_at"])
+	}
+	if number(t, finished["end_span_minutes"]) != 6*24*60+12*60 {
+		t.Fatalf("end_span_minutes = %v，应为 6 天 12 小时", finished["end_span_minutes"])
+	}
+	if finished["end_span_text"] != "6 天 12 小时" {
+		t.Fatalf("end_span_text = %v，应为 6 天 12 小时", finished["end_span_text"])
+	}
+
+	// 不传结束时间：按当前时间
+	other := api.object("POST", "/api/experiments", map[string]any{
+		"name": "默认当前时间", "started_at": formatDateTime(time.Now().Add(-24 * time.Hour)),
+		"interval_value": 1, "interval_unit": "d",
+	}, http.StatusCreated)
+	otherPath := "/api/experiments/" + strconv.FormatInt(int64(number(t, other["id"])), 10)
+	defaulted := api.object("POST", otherPath+"/finish", map[string]any{"status": "done"}, http.StatusOK)
+	if minutes := number(t, defaulted["end_span_minutes"]); minutes < 23*60 || minutes > 25*60 {
+		t.Fatalf("不传 ended_at 时应按当前时间，end_span_minutes = %v", minutes)
+	}
+}
+
+// 结束时间早于开始时间要被拒，并给出可读的提示
+func TestExperimentFinishRejectsEndedAtBeforeStart(t *testing.T) {
+	api := newTestAPI(t)
+	exp := api.object("POST", "/api/experiments", map[string]any{
+		"name": "时间填反了", "started_at": "2026-11-13 22:00",
+		"interval_value": 1, "interval_unit": "d",
+	}, http.StatusCreated)
+	expPath := "/api/experiments/" + strconv.FormatInt(int64(number(t, exp["id"])), 10)
+	status, data := api.do("POST", expPath+"/finish", map[string]any{
+		"status": "done", "ended_at": "2026-11-01 09:00",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("结束时间早于开始时间应返回 400，实际 %d：%s", status, data)
+	}
+	// 失败后实验应保持进行中，不能被改成已完成
+	detail := api.object("GET", expPath, nil, http.StatusOK)
+	if detail["status"] != "active" {
+		t.Fatalf("被拒绝后状态 = %v，应仍为 active", detail["status"])
 	}
 }
 

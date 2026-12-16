@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$version = '4.0.0'
+$version = '4.1.1'
 $release = Join-Path $root 'release'
 if (-not $env:GOCACHE) { $env:GOCACHE = Join-Path $root '.tools\gocache' }
 $go = (Get-Command go -ErrorAction SilentlyContinue).Source

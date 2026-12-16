@@ -884,6 +884,103 @@ def test_pending_checkpoint_has_no_actual_span(client):
 
 
 # --------------------------------------------------------------------------
+# 最终完成（标记完成）的实际间隔：中间一个检查点都没勾也要有
+# --------------------------------------------------------------------------
+def test_end_span_when_finished_without_checkpoints(client):
+    """标记完成、中途没勾任何检查点：仍要给出「完成 ↔ 开始实验」的实际间隔。"""
+    started = datetime.now() - timedelta(hours=73)
+    exp = create_experiment(
+        client,
+        started_at=started.strftime("%Y-%m-%d %H:%M"),
+        interval_value=1,
+        interval_unit="d",
+    )
+    assert exp["checkpoints"], "新建实验应排出检查点"
+
+    body = client.post(
+        f"/api/experiments/{exp['id']}/finish",
+        json={"status": "done", "end_reason": "到点收尾"},
+    ).get_json()
+    # 未完成的点被清掉，时间轴上没有任何已勾选的记录
+    assert body["checkpoints"] == []
+    assert body["end_from"] == "实验开始"
+    assert 71 * 60 <= body["end_span_minutes"] <= 74 * 60
+    assert body["end_span_text"].endswith("小时")
+
+    # 详情接口也要带上，刷新抽屉后仍然能看到
+    detail = client.get(f"/api/experiments/{exp['id']}").get_json()
+    assert detail["end_span_minutes"] == body["end_span_minutes"]
+    assert detail["end_span_text"] == body["end_span_text"]
+
+
+def test_end_span_disappears_after_restart(client):
+    exp = create_experiment(client)
+    client.post(f"/api/experiments/{exp['id']}/finish", json={"status": "done"})
+    reopened = client.patch(f"/api/experiments/{exp['id']}", json={"status": "active"}).get_json()
+    assert reopened["end_span_minutes"] is None
+    assert reopened["end_span_text"] == ""
+    assert reopened["end_from"] is None
+
+
+def test_finish_accepts_manual_ended_at(client):
+    """结束时间可手动指定：传了就按传的算间隔，不传按当前时间。"""
+    exp = create_experiment(client, started_at="2026-11-13 22:00")
+    body = client.post(
+        f"/api/experiments/{exp['id']}/finish",
+        json={"status": "done", "ended_at": "2026-11-20 10:00"},
+    ).get_json()
+    assert body["ended_at"] == "2026-11-20 10:00"
+    assert body["end_span_minutes"] == 6 * 24 * 60 + 12 * 60
+    assert body["end_span_text"] == "6 天 12 小时"
+
+
+def test_finish_defaults_to_now_and_rejects_early_time(client):
+    """不传结束时间按当前时间；早于开始时间要被拒，且实验状态不变。"""
+    started = datetime.now() - timedelta(hours=24)
+    exp = create_experiment(client, started_at=started.strftime("%Y-%m-%d %H:%M"))
+    defaulted = client.post(f"/api/experiments/{exp['id']}/finish", json={"status": "done"}).get_json()
+    assert 23 * 60 <= defaulted["end_span_minutes"] <= 25 * 60
+
+    other = create_experiment(client, name="时间填反了", started_at="2026-11-13 22:00")
+    rejected = client.post(
+        f"/api/experiments/{other['id']}/finish",
+        json={"status": "done", "ended_at": "2026-11-01 09:00"},
+    )
+    assert rejected.status_code == 400, rejected.get_json()
+    assert "不能早于实验开始时间" in rejected.get_json()["error"]["message"]
+    still = client.get(f"/api/experiments/{other['id']}").get_json()
+    assert still["status"] == "active"
+
+
+def test_end_span_helper_text_and_aborted():
+    """结束间隔的文案与基准（纯函数，不依赖当前时间）。"""
+    from backend.services.experiments import annotate_end_span
+
+    summary = {"status": "done", "started_at": "2026-11-13 22:00", "ended_at": "2026-12-01 09:04"}
+    annotate_end_span(summary)
+    assert summary["end_span_text"] == "17 天 11 小时"
+    assert summary["end_span_minutes"] == 17 * 24 * 60 + 11 * 60 + 4
+    assert summary["end_from"] == "实验开始"
+
+    # 终止实验同样记录，短时长按小时
+    aborted = {"status": "aborted", "started_at": "2026-12-01 09:00", "ended_at": "2026-12-01 21:30"}
+    annotate_end_span(aborted)
+    assert aborted["end_span_text"] == "12 小时"
+
+    # 没结束 / 缺开始时间 / 脏数据：不硬造间隔
+    for case in (
+        {"status": "active", "started_at": "2026-05-01 09:00", "ended_at": "2026-05-02 09:00"},
+        {"status": "done", "started_at": "2026-05-01 09:00", "ended_at": None},
+        {"status": "done", "started_at": "", "ended_at": "2026-05-02 09:00"},
+        {"status": "done", "started_at": "2026-05-01 09:00", "ended_at": "不是时间"},
+    ):
+        annotate_end_span(case)
+        assert case["end_span_minutes"] is None
+        assert case["end_span_text"] == ""
+        assert case["end_from"] is None
+
+
+# --------------------------------------------------------------------------
 # 手动/补检查点不应被当成循环起点（soft agar 场景回归）
 # --------------------------------------------------------------------------
 def test_completing_manual_checkpoint_does_not_schedule(client):

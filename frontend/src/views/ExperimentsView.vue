@@ -379,7 +379,35 @@
               </div>
             </div>
           </div>
-          <div v-if="!timeline.length" class="empty-hint" style="padding: 26px">
+          <!-- 最终完成：中间一个检查点都没勾时，也要能看到「完成 ↔ 开始实验」的实际间隔 -->
+          <div
+            v-if="detail.ended_at"
+            class="tl-item tl-end"
+            :class="detail.status === 'aborted' ? 'state-aborted' : 'state-done'"
+          >
+            <div class="tl-axis">
+              <span class="tl-dot" />
+            </div>
+            <div class="tl-body">
+              <div class="tl-top">
+                <span class="tl-time">{{ detail.ended_at }}</span>
+                <span class="tl-relative faint">
+                  {{ detail.status === 'done' ? '标记完成' : '终止实验' }}
+                </span>
+                <el-tag size="small" :type="detail.status === 'done' ? 'success' : 'info'" effect="plain">
+                  {{ experimentStatusMeta(detail.status).label }}
+                </el-tag>
+              </div>
+              <div v-if="detail.end_span_minutes != null" class="tl-span">
+                <span class="span-chip" :title="`基准：${detail.end_from || '实验开始'}`">
+                  <el-icon><Timer /></el-icon>
+                  实际间隔 <b>{{ detail.end_span_text }}</b>
+                  <em class="span-from">（自{{ detail.end_from || '实验开始' }}）</em>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div v-if="!timeline.length && !detail.ended_at" class="empty-hint" style="padding: 26px">
             <span class="icon">📅</span>还没有时间点，点「加一个时间点」安排第一次检查
           </div>
         </div>
@@ -406,13 +434,27 @@
       @saved="onCompleted"
     />
 
-    <el-dialog v-model="finishVisible" :title="finishForm.status === 'done' ? '结束实验' : '终止实验'" width="min(460px, 94vw)">
+    <el-dialog v-model="finishVisible" :title="finishForm.status === 'done' ? '标记完成' : '终止实验'" width="min(500px, 94vw)" @open="syncFinishForm">
       <el-form label-width="88px" label-position="left">
         <el-form-item label="结束方式">
           <el-radio-group v-model="finishForm.status">
             <el-radio-button value="done">已完成</el-radio-button>
             <el-radio-button value="aborted">提前终止</el-radio-button>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item :label="finishForm.status === 'done' ? '完成时间' : '终止时间'" required>
+          <el-date-picker
+            v-model="finishForm.ended_at"
+            type="datetime"
+            format="YYYY-MM-DD HH:mm"
+            value-format="YYYY-MM-DD HH:mm"
+            :clearable="false"
+            style="width: 100%"
+          />
+          <div class="form-tip">
+            默认当前时间；事后补记可改成真实的完成时间
+            <template v-if="detail?.started_at">（实验开始于 {{ detail.started_at }}）</template>
+          </div>
         </el-form-item>
         <el-form-item label="原因">
           <el-input
@@ -425,7 +467,14 @@
           />
         </el-form-item>
       </el-form>
-      <el-alert type="info" :closable="false" show-icon>
+      <div class="finish-preview">
+        <el-icon><Timer /></el-icon>
+        <span>
+          与开始实验的实际间隔：
+          <b>{{ finishSpanText }}</b>
+        </span>
+      </div>
+      <el-alert type="info" :closable="false" show-icon style="margin-top: 10px">
         结束后不再提醒，剩余的待检查时间点会被清除；已经勾选的检查记录会保留。
       </el-alert>
       <template #footer>
@@ -556,10 +605,10 @@ const editCheckpointVisible = ref(false)
 const savingCheckpoint = ref(false)
 const editCheckpointForm = reactive({ id: null, due_at: '', notes: '' })
 
-// 结束实验（原因自填可空）
+// 结束实验（完成时间可改，原因自填可空）
 const finishVisible = ref(false)
 const finishing = ref(false)
-const finishForm = reactive({ status: 'done', reason: '' })
+const finishForm = reactive({ status: 'done', reason: '', ended_at: '' })
 
 const cellStatuses = ['良好', '一般', '较差', '污染']
 const stats = computed(() => reminders.summary?.stats || {})
@@ -861,26 +910,63 @@ async function unshelveExperiment() {
 }
 
 function finishExperiment(status) {
-  // 结束实验：原因自填可空，同时清除剩余的待检查时间点
+  // 结束实验：完成时间默认现在（可改），原因自填可空，同时清除剩余的待检查时间点
   finishForm.status = status === 'aborted' ? 'aborted' : 'done'
   finishForm.reason = ''
+  finishForm.ended_at = toLocalMinute(new Date())
   finishVisible.value = true
 }
 
+// 打开弹窗时兜底：没填过时间就给当前时间
+function syncFinishForm() {
+  if (!finishForm.ended_at) finishForm.ended_at = toLocalMinute(new Date())
+}
+
+// 弹窗里实时预览「最终完成 ↔ 开始实验」的间隔，规则与后端一致：
+// 不足 1 小时按分钟，≤72 小时按小时，再往上「N 天 M 小时」
+const finishSpanText = computed(() => {
+  if (!detail.value?.started_at || !finishForm.ended_at) return '—'
+  const started = new Date(detail.value.started_at.replace(' ', 'T'))
+  const ended = new Date(finishForm.ended_at.replace(' ', 'T'))
+  const minutes = Math.round((ended.getTime() - started.getTime()) / 60000)
+  if (!Number.isFinite(minutes)) return '—'
+  if (minutes < 0) return '结束时间早于实验开始，请检查'
+  if (minutes < 60) return `${minutes} 分钟`
+  const hours = Math.floor(minutes / 60)
+  if (hours <= 72) return `${hours} 小时`
+  const days = Math.floor(hours / 24)
+  const rest = hours % 24
+  return rest === 0 ? `${days} 天` : `${days} 天 ${rest} 小时`
+})
+
 async function submitFinish() {
   if (!detail.value) return
+  if (!finishForm.ended_at) {
+    ElMessage.warning('请填写完成时间')
+    return
+  }
+  if (detail.value.started_at) {
+    const started = new Date(detail.value.started_at.replace(' ', 'T'))
+    const ended = new Date(finishForm.ended_at.replace(' ', 'T'))
+    if (ended.getTime() < started.getTime()) {
+      ElMessage.warning('完成时间不能早于实验开始时间')
+      return
+    }
+  }
   finishing.value = true
   try {
     const result = await experimentApi.finish(detail.value.id, {
       status: finishForm.status,
       end_reason: finishForm.reason.trim() || null,
+      ended_at: finishForm.ended_at,
     })
     finishVisible.value = false
     await refreshAll()
     await loadDetail(detail.value.id, { keepFocus: true })
     const removed = result.removed_checkpoints || 0
+    const span = result.end_span_text ? `，实际间隔 ${result.end_span_text}` : ''
     ElMessage.success(
-      `${finishForm.status === 'done' ? '实验已完成' : '实验已终止'}${removed ? `，清除 ${removed} 个待检查时间点` : ''}`,
+      `${finishForm.status === 'done' ? '实验已完成' : '实验已终止'}${span}${removed ? `，清除 ${removed} 个待检查时间点` : ''}`,
     )
   } finally {
     finishing.value = false
@@ -1474,6 +1560,45 @@ watch(
 .tl-done-at {
   font-size: 11px;
   color: var(--ct-faint);
+}
+
+/* 时间轴上的「最终完成」节点 */
+.tl-end .tl-time {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--ct-text);
+}
+
+.tl-end .tl-dot {
+  border-color: var(--ct-success);
+  background: var(--ct-success);
+}
+
+.tl-end.state-aborted .tl-dot {
+  border-color: var(--ct-muted);
+  background: #fff;
+}
+
+.tl-end .span-chip {
+  background: #eef7f4;
+  border-color: #cfe6df;
+}
+
+/* 标记完成弹窗里的「与开始实验的实际间隔」预览 */
+.finish-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--ct-primary-soft);
+  color: var(--ct-primary);
+  font-size: 12.5px;
+}
+
+.finish-preview b {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 实际间隔（提前 / 延后） */

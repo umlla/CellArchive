@@ -597,6 +597,9 @@ func updateExperiment(ctx context.Context, q Querier, experimentID int64, payloa
 
 // finishExperiment 结束实验：标记为已完成/已终止，并清掉剩余的待检查时间点。
 // 已勾选的检查记录全部保留，只是不再提醒。
+//
+// 结束时间：前端不传（或传空）时按当前时间；传了就按传的来，
+// 方便事后补记「其实昨天就做完了」。
 func finishExperiment(ctx context.Context, q Querier, experimentID int64, payload map[string]any, username any) (Row, error) {
 	experiment, err := getExperimentRow(ctx, q, experimentID)
 	if err != nil {
@@ -610,10 +613,21 @@ func finishExperiment(ctx context.Context, q Querier, experimentID int64, payloa
 	if err != nil {
 		return nil, err
 	}
+	endedAt := nowMinute()
+	if text := strings.TrimSpace(asString(payload["ended_at"])); text != "" {
+		parsed, parseErr := parseDateTime(text, "结束时间")
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		endedAt = parsed
+	}
+	if started := experimentStartTime(experiment); started != nil && endedAt.Before(*started) {
+		return nil, validationError("结束时间不能早于实验开始时间（" + formatDateTime(*started) + "）")
+	}
 	nowText := formatDateTime(nowMinute())
 	if _, err := q.ExecContext(ctx,
 		`UPDATE culture_experiments SET status = ?, ended_at = ?, end_reason = ?, updated_at = ? WHERE id = ?`,
-		status, nowText, nullableText(reason), nowText, experimentID); err != nil {
+		status, formatDateTime(endedAt), nullableText(reason), nowText, experimentID); err != nil {
 		return nil, err
 	}
 	// 清掉所有未完成的检查点（含已逾期的），避免留下永久逾期

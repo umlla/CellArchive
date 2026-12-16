@@ -450,12 +450,7 @@ def annotate_actual_spans(checkpoints: list[dict[str, Any]], experiment: dict[st
     基准是**实验开始时间**（experiment.started_at，搁置实验移入日程时写入），
     不是上一次检查。这样每个检查点都能看出「距离开头过了多久」。
     """
-    started = None
-    if experiment.get("started_at"):
-        try:
-            started = parse_dt(experiment["started_at"])
-        except ValidationError:
-            started = None
+    started = _experiment_start(experiment)
 
     for item in checkpoints:
         item["actual_span_minutes"] = None
@@ -473,6 +468,44 @@ def annotate_actual_spans(checkpoints: list[dict[str, Any]], experiment: dict[st
         item["actual_span_minutes"] = minutes
         item["actual_span_text"] = actual_span_text(minutes)
         item["actual_from"] = "实验开始"
+
+
+def _experiment_start(experiment: dict[str, Any]) -> datetime | None:
+    """实验开始时间（started_at）：所有「实际间隔」的基准。"""
+    text = str(experiment.get("started_at") or "").strip()
+    if not text:
+        return None
+    try:
+        return parse_dt(text)
+    except ValidationError:
+        return None
+
+
+def annotate_end_span(experiment: dict[str, Any]) -> None:
+    """给「已标记完成 / 已终止」补上最终完成距实验开始的实际间隔。
+
+    中间的检查点一个都没勾时，时间轴上原本没有任何「实际间隔」，
+    这里补一条结束记录，保证「最终完成 ↔ 开始实验」的总时长始终能看到。
+    """
+    experiment["end_span_minutes"] = None
+    experiment["end_span_text"] = ""
+    experiment["end_from"] = None
+    if experiment.get("status") not in ("done", "aborted"):
+        return
+    end_text = str(experiment.get("ended_at") or "").strip()
+    if not end_text:
+        return
+    try:
+        ended = parse_dt(end_text)
+    except ValidationError:
+        return
+    started = _experiment_start(experiment)
+    if started is None:
+        return
+    minutes = int(round((ended - started).total_seconds() / 60))
+    experiment["end_span_minutes"] = minutes
+    experiment["end_span_text"] = actual_span_text(minutes)
+    experiment["end_from"] = "实验开始"
 
 
 def decorate_checkpoint(checkpoint: dict[str, Any], now: datetime,
@@ -540,6 +573,8 @@ def get_experiment(conn: sqlite3.Connection, experiment_id: int,
     ]
     # 实际间隔 / 提前延后，供详情页展示
     annotate_actual_spans(summary["checkpoints"], summary)
+    # 最终完成（标记完成/终止）距实验开始多久：中间一个检查点都没勾也要有
+    annotate_end_span(summary)
     return _attach_relations(conn, [summary])[0]
 
 
@@ -1032,6 +1067,9 @@ def finish_experiment(
     """结束实验：标记为已完成/已终止，原因由用户自填（可留空），并清掉剩余的待检查时间点。
 
     已勾选的检查记录全部保留，只是不再提醒。
+
+    结束时间：不传（或传空）时按当前时间；传了就按传的来，
+    方便事后补记「其实昨天就做完了」。
     """
     experiment = _experiment_row(conn, experiment_id)
     status = payload.get("status") or "done"
@@ -1039,10 +1077,25 @@ def finish_experiment(
         status = "done"
     reason = normalize_text(payload.get("end_reason"), max_length=200) or None
 
+    end_text = str(payload.get("ended_at") or "").strip()
+    ended_at = parse_dt(end_text) if end_text else _now()
+    started = _experiment_start(experiment)
+    if started is not None and ended_at < started:
+        # 结束时间默认取当前时间；实验开始时间在未来（还没开始）时直接拒绝，
+        # 而不是悄悄把结束时间推到未来
+        if not end_text:
+            raise ValidationError(
+                f"实验开始时间（{fmt_dt(started)}）还在未来，请填写实际完成时间"
+            )
+        raise ValidationError(f"结束时间不能早于实验开始时间（{fmt_dt(started)}）")
+    if started is not None and ended_at > started:
+        # 结束时间不会晚于现在：改过系统时间或记录有偏差时，最多算到现在
+        ended_at = min(ended_at, _now())
+
     now_text = fmt_dt(_now())
     conn.execute(
         "UPDATE culture_experiments SET status = ?, ended_at = ?, end_reason = ?, updated_at = ? WHERE id = ?",
-        (status, now_text, reason, now_text, experiment_id),
+        (status, fmt_dt(ended_at), reason, now_text, experiment_id),
     )
     # 清掉所有未完成的检查点（含已逾期的），避免留下永久逾期
     removed = conn.execute(
