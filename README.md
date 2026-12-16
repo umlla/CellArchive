@@ -28,7 +28,7 @@
 
 ### 方式一：Windows 免安装版（推荐）
 
-**不需要安装 Python 和 Node.js。**
+**不需要安装任何运行时，单个 exe 双击即用。**
 
 1. 到 [Releases](https://github.com/umlla/CellArchive/releases) 下载 `CellArchive-<版本>-win64.zip`
 2. 解压到任意文件夹
@@ -54,7 +54,7 @@
 
 ### 方式二：源码运行
 
-需要 **Go 1.21+**（后端）和 **Node.js 18+**（只在构建页面时用）。
+需要 **Go 1.21+**（编译后端）和 **Node.js 18+**（只在构建页面时用）。
 
 ```bash
 git clone https://github.com/umlla/CellArchive.git
@@ -83,6 +83,8 @@ go run ./cmd/celltracker
 ```
 
 浏览器打开 <http://127.0.0.1:18600/>。
+
+编译成单个 exe 后也可以直接双击 `start.bat`（Windows）或 `start.command`（macOS）启动。
 
 **打包成单文件 exe**
 

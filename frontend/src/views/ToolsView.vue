@@ -180,7 +180,7 @@
         <ol class="auth-steps">
           <li>编辑项目根目录的 <code>config.json</code>，把 <code>auth.enabled</code> 改为 <code>true</code>，并重启服务。</li>
           <li>首次开启会自动创建账号 <code>{{ meta?.auth?.bootstrap_username || 'admin' }}</code>（密码在 config.json 的 <code>bootstrap_password</code>）。</li>
-          <li>登录后可在命令行修改密码：<code>python -m backend.auth set-password --username admin --password 新密码</code></li>
+          <li>要修改密码：改 <code>config.json</code> 里的 <code>bootstrap_password</code> 后重启服务即可生效。</li>
         </ol>
         <pre class="config-sample">{
   "host": "0.0.0.0",
